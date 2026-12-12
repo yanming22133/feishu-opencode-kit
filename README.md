@@ -7,6 +7,23 @@
 1. **出站文件**：插件只会把「超长回答」转成 `.md`，没有开放的发文件入口。`feishu-send.py` 用两个 OpenAPI（上传 + 发消息）补上，零第三方依赖。
 2. **可复现的部署步骤**：尤其是三个官方文档里查不到的平台坑（见 [docs/pitfalls.md](docs/pitfalls.md)）。
 
+## 审批：从逐次到一键放行
+
+默认 `permissionGate: "gate"` + `allowTools: ["read","glob","grep","webfetch"]`，所以 `bash` / `edit` 会逐个弹审批卡。
+
+想让手机上的助手**完全不问**（turbo）：
+
+```json
+{ "permissionGate": "gate", "allowTools": ["*"] }
+```
+
+`allowTools` 在 `ask` 判定**之前**生效，`"*"` 命中所有动作，于是不会再出审批卡。
+`permissionGate` 不要设成 `off`——那样插件不再接管判定，opencode 原生的 ask 没人应答，任务会挂住。
+
+⚠️ 这等于把 shell 和文件编辑的审批全部关掉。能用 `bash` 的 agent 可以读写整台机器，**只在自己的机器上用**，别把这个配置分享出去。
+
+想按会话细粒度控制，用 `/perm`：`🔒 只读` / `✏️ 可编辑` / `⚠️ 高风险审批` / `🔓 完全信任`。
+
 ## 交互模式：直连（推荐）
 
 默认配置里 `threadRouting: false` + `quickNew: false`，效果是**打开机器人直接说话**：
