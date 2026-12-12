@@ -1,0 +1,175 @@
+diff --git a/src/feishu/send-file.ts b/src/feishu/send-file.ts
+new file mode 100644
+index 0000000..20fb6b8
+--- /dev/null
++++ b/src/feishu/send-file.ts
+@@ -0,0 +1,82 @@
++/**
++ * `/sendfile` 的纯函数部分：路径校验、敏感文件名拦截、体积格式化。
++ *
++ * 设计原则：
++ * - **只做本地校验**，不碰网络，便于单测。
++ * - 路径一律先 `realpath` 再判根，防符号链接绕过 `allowedRoots`。
++ * - 敏感文件名默认拒绝；宁可误拦，不可误发（凭证一旦进了聊天记录就收不回来）。
++ */
++import { realpath } from "node:fs/promises";
++import { basename, isAbsolute, resolve, sep } from "node:path";
++
++/** 飞书文件消息上限 30MB；超过只能先压缩。 */
++export const SEND_FILE_DEFAULT_MAX_BYTES = 30 * 1024 * 1024;
++
++/** 默认拒绝的文件名（凭证 / 密钥 / 本插件自己的配置）。 */
++const DENY_NAME_PATTERNS: readonly RegExp[] = [
++  /^\.env(\..+)?$/i,
++  /^id_(rsa|dsa|ecdsa|ed25519)$/i,
++  /^\.?git-credentials$/i,
++  /^\.npmrc$/i,
++  /^credentials(\..+)?$/i,
++  /^feishu\.json$/i,
++  /^send\.json$/i,
++  /\.(pem|key|p12|pfx|kdbx|keystore)$/i,
++];
++
++export type SendFileCheck =
++  | { readonly ok: true; readonly path: string }
++  | { readonly ok: false; readonly message: string };
++
++/** `candidate` 是否等于 `root` 或位于其下（按路径分隔符对齐，避免 `/a/bc` 命中 `/a/b`）。 */
++export function isInsideRoot(candidate: string, root: string): boolean {
++  const c = resolve(candidate);
++  const r = resolve(root);
++  if (c === r) return true;
++  const prefix = r.endsWith(sep) ? r : r + sep;
++  return c.startsWith(prefix);
++}
++
++export function isDeniedName(name: string): boolean {
++  return DENY_NAME_PATTERNS.some((re) => re.test(name));
++}
++
++export function formatBytes(bytes: number): string {
++  if (!Number.isFinite(bytes) || bytes < 0) return "?";
++  if (bytes < 1024) return `${bytes} B`;
++  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
++  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
++}
++
++/**
++ * 把用户输入的路径解析成可发送的**真实路径**。
++ * 只做校验，不读文件内容（大小/类型由调用方 stat 判断）。
++ */
++export async function resolveSendable(
++  raw: string,
++  allowedRoots: readonly string[],
++): Promise<SendFileCheck> {
++  const input = raw.trim().replace(/^["']|["']$/g, "");
++  if (!input) return { ok: false, message: "用法：`/sendfile <文件绝对路径>`" };
++  if (!isAbsolute(input)) {
++    return { ok: false, message: "请给绝对路径（例如 `F:\\Desktop\\报告.pdf`）。" };
++  }
++  if (allowedRoots.length === 0) {
++    return { ok: false, message: "未配置 `allowedRoots`，拒绝发送任何文件。" };
++  }
++
++  let real: string;
++  try {
++    real = await realpath(input);
++  } catch {
++    return { ok: false, message: `文件不存在：\`${input}\`` };
++  }
++
++  if (!allowedRoots.some((root) => isInsideRoot(real, root))) {
++    return { ok: false, message: "路径不在 `allowedRoots` 允许范围内，已拒绝。" };
++  }
++  if (isDeniedName(basename(real))) {
++    return { ok: false, message: "该文件名疑似凭证/密钥，已拒绝发送。" };
++  }
++  return { ok: true, path: real };
++}
+diff --git a/test/send-file.test.ts b/test/send-file.test.ts
+new file mode 100644
+index 0000000..d5a4fca
+--- /dev/null
++++ b/test/send-file.test.ts
+@@ -0,0 +1,81 @@
++import { describe, expect, it } from "vitest";
++import {
++  formatBytes,
++  isDeniedName,
++  isInsideRoot,
++  resolveSendable,
++  SEND_FILE_DEFAULT_MAX_BYTES,
++} from "../src/feishu/send-file.js";
++import { mkdtemp, writeFile, symlink } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++
++describe("isInsideRoot", () => {
++  it("accepts the root itself and children", () => {
++    expect(isInsideRoot("/data/reports", "/data")).toBe(true);
++    expect(isInsideRoot("/data/reports/a.pdf", "/data")).toBe(true);
++  });
++
++  it("rejects prefix look-alikes", () => {
++    expect(isInsideRoot("/datax/a.pdf", "/data")).toBe(false);
++    expect(isInsideRoot("/etc/passwd", "/data")).toBe(false);
++  });
++});
++
++describe("isDeniedName", () => {
++  it.each([".env", ".env.local", "id_rsa", "server.pem", "feishu.json", "send.json", "credentials.json"])(
++    "denies %s",
++    (name) => expect(isDeniedName(name)).toBe(true),
++  );
++
++  it.each(["report.pdf", "photo.jpg", "notes.md"])("allows %s", (name) =>
++    expect(isDeniedName(name)).toBe(false),
++  );
++});
++
++describe("formatBytes", () => {
++  it("formats units", () => {
++    expect(formatBytes(512)).toBe("512 B");
++    expect(formatBytes(2048)).toBe("2.0 KB");
++    expect(formatBytes(SEND_FILE_DEFAULT_MAX_BYTES)).toBe("30.0 MB");
++  });
++});
++
++describe("resolveSendable", () => {
++  it("rejects empty, relative and missing paths", async () => {
++    expect((await resolveSendable("   ", ["/"])).ok).toBe(false);
++    expect((await resolveSendable("report.pdf", ["/"])).ok).toBe(false);
++    expect((await resolveSendable("/definitely/not/here.pdf", ["/"])).ok).toBe(false);
++  });
++
++  it("rejects a real file outside the roots", async () => {
++    const dir = await mkdtemp(join(tmpdir(), "sendfile-"));
++    const file = join(dir, "a.txt");
++    await writeFile(file, "x");
++    const res = await resolveSendable(file, [join(dir, "nope")]);
++    expect(res.ok).toBe(false);
++  });
++
++  it("accepts a real file inside the roots", async () => {
++    const dir = await mkdtemp(join(tmpdir(), "sendfile-"));
++    const file = join(dir, "a.txt");
++    await writeFile(file, "x");
++    const res = await resolveSendable(file, [dir]);
++    expect(res.ok).toBe(true);
++  });
++
++  it("rejects a symlink that escapes the roots", async () => {
++    const inside = await mkdtemp(join(tmpdir(), "sendfile-in-"));
++    const outside = await mkdtemp(join(tmpdir(), "sendfile-out-"));
++    const target = join(outside, "secret.txt");
++    await writeFile(target, "s");
++    const link = join(inside, "link.txt");
++    try {
++      await symlink(target, link);
++    } catch {
++      return; // Windows without developer mode cannot create symlinks
++    }
++    const res = await resolveSendable(link, [inside]);
++    expect(res.ok).toBe(false);
++  });
++});
